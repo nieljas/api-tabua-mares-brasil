@@ -1,0 +1,66 @@
+name: Atualizar Tábuas de Maré
+
+on:
+  schedule:
+    # Toda segunda-feira de novembro e dezembro, às 06:00 UTC (03:00 em Brasília).
+    # minuto hora dia-do-mês mês dia-da-semana (1 = segunda-feira)
+    - cron: "0 6 * 11,12 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: atualizar-tabuas-mare
+  cancel-in-progress: false
+
+jobs:
+  atualizar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Instalar dependências Python
+        run: pip install -r requirements.txt
+
+      - name: Instalar Xvfb
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
+      - name: Instalar Google Chrome
+        id: setup-chrome
+        uses: browser-actions/setup-chrome@v2
+        with:
+          chrome-version: stable
+
+      - name: Baixar PDFs das tábuas de maré (ano mais recente)
+        env:
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
+          CHROME_NO_SANDBOX: "1"
+          PDF_DIR: ${{ runner.temp }}/pdfs
+        run: |
+          xvfb-run -a python scripts/marinha_tabuas_mare.py download -o "$PDF_DIR" --workers 6
+
+      - name: Converter PDFs em JSON (dados/)
+        env:
+          PDF_DIR: ${{ runner.temp }}/pdfs
+        run: python scripts/converter_pdfs.py "$PDF_DIR" -o dados
+
+      - name: Commit e push da pasta dados/
+        run: |
+          if [ -z "$(git status --porcelain -- dados)" ]; then
+            echo "Nenhuma mudança em dados/; nada para commitar."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dados
+          git commit -m "chore(dados): atualiza tábuas de maré ($(date -u +%Y-%m-%d))"
+          git push
