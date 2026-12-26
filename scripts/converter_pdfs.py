@@ -3,21 +3,30 @@
 """Converte os PDFs das Tábuas de Maré do CHM/Marinha em JSON leve para o app.
 
 Entrada:
-  pasta com os PDFs baixados por ``marinha_tabuas_mare.py`` e o ``portos.json``
-  gerado junto (o script também aceita uma pasta só com PDFs, extraindo
-  número/nome/UF/ano do nome dos arquivos e as coordenadas do próprio PDF).
+  uma ou mais pastas com os PDFs baixados por ``marinha_tabuas_mare.py`` e o
+  ``portos.json`` gerado junto (o script também aceita uma pasta só com PDFs,
+  extraindo número/nome/UF/ano do nome dos arquivos e as coordenadas do próprio PDF).
+
+Janela móvel de 2 anos:
+  são aproveitados apenas os anos ``--ano-atual`` (padrão: ano corrente) e
+  ``ano_atual + 1``; PDFs de anos anteriores são descartados. Quando o mesmo
+  porto aparece em mais de uma pasta/ano, os dias são mesclados no mesmo JSON,
+  ordenados por data e sem duplicatas.
 
 Saída (padrão: pasta ``dados``):
   dados/portos.json          índice com os portos convertidos
   dados/portos/<slug>.json   um arquivo por porto (cabeçalho + dias + marés)
 
-Regra de validação: o JSON de um porto só é gerado se a extração produzir pelo
-menos ``--min-dias`` (padrão: 300) dias válidos.
+Cada JSON de porto (e o índice) traz ``ano`` = maior ano disponível e
+``anos_disponiveis`` = lista ordenada dos anos presentes.
+
+Regra de validação: cada PDF precisa produzir pelo menos ``--min-dias``
+(padrão: 300) dias válidos para o respectivo ano.
 
 Uso:
   python scripts/converter_pdfs.py <pasta_dos_pdfs>
-  python scripts/converter_pdfs.py <pasta_dos_pdfs> -o dados
-  python scripts/converter_pdfs.py C:\\...\\dl_2027 -o dados --min-dias 300
+  python scripts/converter_pdfs.py <pasta_2026> <pasta_2027> -o dados
+  python scripts/converter_pdfs.py C:\\...\\dl_2026 C:\\...\\dl_2027 -o dados --ano-atual 2026
 
 Dependência: pdfplumber  ->  pip install -r requirements.txt
 """
@@ -34,6 +43,7 @@ import shutil
 import sys
 import unicodedata
 from collections import Counter
+from datetime import date
 from pathlib import Path
 
 try:
@@ -228,6 +238,61 @@ def _agrupar_linhas(chars: list[dict], tolerancia: float = 1.5) -> list[dict]:
     return linhas
 
 
+def _mes_do_texto(texto: str) -> int | None:
+    return _MES_IDX.get(_norm((texto or "").strip(".,:")))
+
+
+def _identificar_meses(rects: list[dict], words: list[dict]) -> list[int | None]:
+    """Descobre o mês de cada coluna (rect).
+
+    O caso normal tem o nome do mês logo acima da coluna. Em alguns PDFs (ex.: 2026 de
+    certos portos) a camada de texto dos títulos fica com coordenadas ``top`` fora da
+    página, mas preserva o alinhamento horizontal e entre si; por isso há o fallback
+    agrupando os nomes de mês por linha (``top``) e casando-os pela posição X.
+    """
+    candidatos = []
+    for w in words:
+        mes = _mes_do_texto(w["text"])
+        if mes is not None:
+            candidatos.append((w, mes, (w["x0"] + w["x1"]) / 2.0))
+
+    meses: list[int | None] = [None] * len(rects)
+    usados: set[int] = set()
+    for ri, r in enumerate(rects):
+        for wi, (w, mes, _) in enumerate(candidatos):
+            if wi in usados:
+                continue
+            if r["x0"] - 2 <= (w["x0"] + w["x1"]) / 2.0 <= r["x1"] + 2 and (
+                r["top"] - 10 <= w["top"] <= r["top"] + 30
+            ):
+                meses[ri] = mes
+                usados.add(wi)
+                break
+
+    if any(m is None for m in meses):
+        # Agrupa os candidatos ainda livres pela linha (top) e escolhe o grupo que
+        # cobre o maior número de colunas sem mês.
+        grupos: dict[float, dict[int, tuple[float, int, int]]] = {}
+        for wi, (w, mes, cx) in enumerate(candidatos):
+            if wi in usados:
+                continue
+            for ri, r in enumerate(rects):
+                if meses[ri] is None and r["x0"] - 2 <= cx <= r["x1"] + 2:
+                    centro = (r["x0"] + r["x1"]) / 2.0
+                    distancia = abs(cx - centro)
+                    chave = round(w["top"], 1)
+                    atual = grupos.setdefault(chave, {})
+                    if ri not in atual or distancia < atual[ri][0]:
+                        atual[ri] = (distancia, mes, wi)
+                    break
+        if grupos:
+            melhor = max(grupos.values(), key=lambda por_rect: len(por_rect))
+            for ri, (_, mes, wi) in melhor.items():
+                meses[ri] = mes
+                usados.add(wi)
+    return meses
+
+
 def _parse_page_tables(page) -> list[dict]:
     """Devolve as colunas (mês x subcoluna de dias) encontradas na página."""
     rects = sorted(
@@ -238,18 +303,10 @@ def _parse_page_tables(page) -> list[dict]:
     if not rects:
         return []
     words = page.extract_words(x_tolerance=2, keep_blank_chars=False)
+    meses = _identificar_meses(rects, words)
     cols: list[dict] = []
     for ri, r in enumerate(rects):
-        mes = None
-        for w in words:
-            chave = _norm(w["text"].strip(".,:"))
-            if (
-                chave in _MES_IDX
-                and r["x0"] - 2 <= (w["x0"] + w["x1"]) / 2 <= r["x1"] + 2
-                and r["top"] - 10 <= w["top"] <= r["top"] + 30
-            ):
-                mes = _MES_IDX[chave]
-                break
+        mes = meses[ri]
         mid = (r["x0"] + r["x1"]) / 2.0
         for si, (sx0, sx1) in enumerate(((r["x0"], mid), (mid, r["x1"]))):
             largura = sx1 - sx0
@@ -268,6 +325,30 @@ def _parse_page_tables(page) -> list[dict]:
                     horas_c.append(c)
                 else:
                     alturas_c.append(c)
+
+            # Alguns PDFs (ex.: 2026 de certos portos) têm a camada de texto dos rótulos de
+            # dia/semana fora da página (``top`` gigante), mas com o mesmo alinhamento
+            # horizontal e o mesmo espaçamento vertical. Quando a coluna normal ficou sem
+            # números de dia, realinha os rótulos "perdidos" pela primeira linha de horários
+            # da própria subcoluna.
+            if horas_c and not any(_RE_DAY.fullmatch(ln["text"]) for ln in _agrupar_linhas(dias_c)):
+                limite_dia = sx0 + 0.33 * largura
+                perdidos = [
+                    c for c in page.chars
+                    if c["text"].strip()
+                    and sx0 <= (c["x0"] + c["x1"]) / 2.0 < limite_dia
+                    and c["top"] > r["bottom"]
+                ]
+                if perdidos:
+                    top_hora = min(ln["top"] for ln in _agrupar_linhas(horas_c))
+                    desloc = min(c["top"] for c in perdidos) - top_hora
+                    for c in perdidos:
+                        top_real = c["top"] - desloc
+                        if r["top"] + 21 < top_real < r["bottom"] - 2:
+                            ajustado = dict(c)
+                            ajustado["top"] = top_real
+                            ajustado["bottom"] = c["bottom"] - desloc
+                            dias_c.append(ajustado)
             cols.append({
                 "rect": ri,
                 "sub": si,
@@ -466,34 +547,104 @@ def _carregar_portos(pdf_dir: Path, listing_path: Path) -> tuple[list[dict], int
     return portos, (max(anos) if anos else None)
 
 
+def _chave_porto(port: dict) -> tuple:
+    """Identidade do porto entre anos/diretórios: número ou nome+UF."""
+    numero = port.get("numero")
+    if isinstance(numero, int):
+        return ("numero", numero)
+    return ("nome", _norm(port.get("nome") or ""), (port.get("uf") or "").upper())
+
+
+def _carregar_entradas(
+    pdf_dirs: list[Path], ano_atual: int
+) -> tuple[dict[tuple, dict], dict[tuple, dict[int, dict]]]:
+    """Lê as listagens de várias pastas/anos, mantendo só a janela [ano_atual, ano_atual+1].
+
+    Devolve (canonico, por_ano):
+      - canonico[chave]: dados do porto no ano mais recente disponível (para slug/índice);
+      - por_ano[chave][ano]: entrada da listagem daquele ano, com a pasta de origem em ``_dir``.
+    """
+    janela = {ano_atual, ano_atual + 1}
+    canonico: dict[tuple, dict] = {}
+    por_ano: dict[tuple, dict[int, dict]] = {}
+
+    for pdf_dir in pdf_dirs:
+        portos, ano_global = _carregar_portos(pdf_dir, pdf_dir / "portos.json")
+        for port in portos:
+            ano = port.get("_ano") or ano_global
+            if ano is None:
+                continue
+            ano = int(ano)
+            if ano not in janela:
+                continue
+            entrada = dict(port)
+            entrada["_ano"] = ano
+            entrada["_dir"] = pdf_dir
+            chave = _chave_porto(entrada)
+            por_ano.setdefault(chave, {}).setdefault(ano, entrada)
+            atual = canonico.get(chave)
+            if atual is None or ano > int(atual["_ano"]):
+                canonico[chave] = entrada
+    return canonico, por_ano
+
+
+def _chave_data(dia: dict) -> tuple[int, int, int]:
+    m = _RE_DATA.fullmatch(str(dia.get("data") or ""))
+    if m:
+        dd, mm, aaaa = (int(g) for g in m.groups())
+        return (aaaa, mm, dd)
+    return (9999, 99, 99)
+
+
 def _escrever_json(caminho: Path, dados) -> None:
     caminho.parent.mkdir(parents=True, exist_ok=True)
     texto = json.dumps(dados, ensure_ascii=False, separators=(",", ":"))
-    caminho.write_text(texto + "\n", encoding="utf-8")
+    temporario = caminho.with_name(caminho.name + ".tmp")
+    temporario.write_text(texto + "\n", encoding="utf-8")
+    os.replace(temporario, caminho)
 
 
-def converter(pdf_dir: Path, out_dir: Path, min_dias: int = MIN_VALID_DAYS) -> int:
+def converter(
+    pdf_dirs: Path | str | list[Path | str],
+    out_dir: Path,
+    min_dias: int = MIN_VALID_DAYS,
+    ano_atual: int | None = None,
+) -> int:
+    """Converte PDFs de uma ou mais pastas, mantendo a janela móvel de 2 anos."""
     if pdfplumber is None:
         print("ERRO: instale as dependências: pip install -r requirements.txt", file=sys.stderr)
         return 1
-    pdf_dir = Path(pdf_dir).resolve()
+    if isinstance(pdf_dirs, (str, os.PathLike)):
+        pdf_dirs = [pdf_dirs]
+    dirs = [Path(d).resolve() for d in pdf_dirs]
     out_dir = Path(out_dir).resolve()
-    if not pdf_dir.is_dir():
-        print(f"ERRO: pasta de PDFs não encontrada: {pdf_dir}", file=sys.stderr)
+    for d in dirs:
+        if not d.is_dir():
+            print(f"ERRO: pasta de PDFs não encontrada: {d}", file=sys.stderr)
+            return 1
+    if ano_atual is None:
+        ano_atual = date.today().year
+    ano_atual = int(ano_atual)
+    janela = {ano_atual, ano_atual + 1}
+
+    canonico, por_ano = _carregar_entradas(dirs, ano_atual)
+    if not canonico:
+        print(
+            f"ERRO: nenhum PDF dos anos {ano_atual} ou {ano_atual + 1} encontrado nas pastas informadas.",
+            file=sys.stderr,
+        )
         return 1
 
-    portos, ano_global = _carregar_portos(pdf_dir, pdf_dir / "portos.json")
-    if not portos:
-        print(f"ERRO: nenhum porto encontrado em {pdf_dir}.", file=sys.stderr)
-        return 1
-    for p in portos:
-        if not p.get("_ano"):
-            p["_ano"] = ano_global
-    portos = [p for p in portos if p.get("_ano")]
-    portos.sort(key=lambda p: (p.get("numero") is None, p.get("numero") or 0))
+    portos = sorted(
+        canonico.values(), key=lambda p: (p.get("numero") is None, p.get("numero") or 0)
+    )
     slugs = build_slugs(portos)
     for p in portos:
         p["_slug"] = slugs[id(p)]
+    for chave, entradas_ano in por_ano.items():
+        slug = canonico[chave]["_slug"]
+        for entrada in entradas_ano.values():
+            entrada["_slug"] = slug
 
     staging = out_dir.parent / (out_dir.name + ".tmp")
     if staging.exists():
@@ -501,6 +652,7 @@ def converter(pdf_dir: Path, out_dir: Path, min_dias: int = MIN_VALID_DAYS) -> i
     (staging / "portos").mkdir(parents=True)
 
     entradas: list[dict] = []
+    anos_indice: set[int] = set()
     falhas: list[str] = []
     total_mares = 0
     total_dias = 0
@@ -508,37 +660,77 @@ def converter(pdf_dir: Path, out_dir: Path, min_dias: int = MIN_VALID_DAYS) -> i
     try:
         total = len(portos)
         for i, port in enumerate(portos, 1):
-            ano = int(port["_ano"])
-            rotulo = f"[{i}/{total}] {port['_slug']}"
-            pdf_path = port.get("_pdf") or _localizar_pdf(pdf_dir, port, ano)
-            if pdf_path is None or not Path(pdf_path).exists():
-                print(f"{rotulo}: IGNORADO (PDF não encontrado)")
-                falhas.append(f"{port.get('numero')} {port.get('nome')}: PDF não encontrado")
+            slug = port["_slug"]
+            rotulo = f"[{i}/{total}] {slug}"
+            chave = _chave_porto(port)
+            entradas_ano = por_ano.get(chave, {})
+            anos_porto = sorted(ano for ano in entradas_ano if ano in janela)
+
+            dias_por_ano: dict[int, list[dict]] = {}
+            cabecalhos: dict[int, dict] = {}
+            for ano in anos_porto:
+                entrada = entradas_ano[ano]
+                pdf_path = entrada.get("_pdf") or _localizar_pdf(entrada["_dir"], entrada, ano)
+                if pdf_path is None or not Path(pdf_path).exists():
+                    print(f"{rotulo}: PDF de {ano} não encontrado")
+                    falhas.append(
+                        f"{port.get('numero')} {port.get('nome')}: PDF de {ano} não encontrado"
+                    )
+                    continue
+
+                problemas: list[str] = []
+                dias_ano: list[dict] = []
+                try:
+                    with pdfplumber.open(str(pdf_path)) as pdf:
+                        cabecalho = extract_header(pdf, entrada, ano, problemas)
+                        dias_ano, problemas_tides = extract_tides(pdf, ano)
+                        problemas.extend(problemas_tides)
+                except Exception as exc:
+                    falhas.append(
+                        f"{port.get('numero')} {port.get('nome')}: erro ao abrir o PDF de {ano} ({exc})"
+                    )
+                    print(f"{rotulo}: PDF de {ano} IGNORADO (erro ao abrir o PDF: {exc})")
+                    continue
+
+                n_dias_ano = len(dias_ano)
+                if n_dias_ano < min_dias:
+                    print(
+                        f"{rotulo}: PDF de {ano} IGNORADO "
+                        f"({n_dias_ano} dias válidos; mínimo {min_dias})"
+                    )
+                    for msg in problemas[:3]:
+                        print(f"           - {msg}")
+                    falhas.append(
+                        f"{port.get('numero')} {port.get('nome')}: apenas {n_dias_ano} dias válidos em {ano}"
+                    )
+                    continue
+
+                dias_por_ano[ano] = dias_ano
+                cabecalhos[ano] = cabecalho
+
+            if not dias_por_ano:
+                print(
+                    f"{rotulo}: IGNORADO (nenhum ano válido na janela "
+                    f"{ano_atual}-{ano_atual + 1})"
+                )
                 continue
 
-            problemas: list[str] = []
+            anos_validos = sorted(dias_por_ano)
+            ano_doc = max(anos_validos)
+            doc = dict(cabecalhos[ano_doc])
+            doc["ano"] = ano_doc
+            doc["anos_disponiveis"] = anos_validos
+
             dias: list[dict] = []
-            try:
-                with pdfplumber.open(str(pdf_path)) as pdf:
-                    cabecalho = extract_header(pdf, port, ano, problemas)
-                    dias, problemas_tides = extract_tides(pdf, ano)
-                    problemas.extend(problemas_tides)
-            except Exception as exc:
-                falhas.append(f"{port.get('numero')} {port.get('nome')}: erro ao abrir o PDF ({exc})")
-                print(f"{rotulo}: IGNORADO (erro ao abrir o PDF: {exc})")
-                continue
-
-            n_dias = len(dias)
-            if n_dias < min_dias:
-                print(f"{rotulo}: IGNORADO ({n_dias} dias válidos; mínimo {min_dias})")
-                for msg in problemas[:3]:
-                    print(f"           - {msg}")
-                falhas.append(f"{port.get('numero')} {port.get('nome')}: apenas {n_dias} dias válidos")
-                continue
-
-            doc = dict(cabecalho)
+            for ano in anos_validos:
+                for dia in dias_por_ano[ano]:
+                    m = _RE_DATA.fullmatch(str(dia.get("data") or ""))
+                    if m and int(m.group(3)) == ano and ano in janela:
+                        dias.append(dia)
+            dias.sort(key=_chave_data)
             doc["dias"] = dias
-            _escrever_json(staging / "portos" / f"{port['_slug']}.json", doc)
+
+            _escrever_json(staging / "portos" / f"{slug}.json", doc)
             entradas.append({
                 "slug": doc["slug"],
                 "numero": doc["numero"],
@@ -550,11 +742,16 @@ def converter(pdf_dir: Path, out_dir: Path, min_dias: int = MIN_VALID_DAYS) -> i
                 "ano": doc["ano"],
                 "arquivo": doc["arquivo"],
             })
+            anos_indice.update(anos_validos)
             n_mares = sum(len(d["mares"]) for d in dias)
             total_mares += n_mares
-            total_dias += n_dias
+            total_dias += len(dias)
+            anos_txt = ", ".join(str(a) for a in anos_validos)
             extra = f"  ({len(problemas)} aviso(s): {problemas[0]})" if problemas else ""
-            print(f"{rotulo}: OK  {n_dias} dias, {n_mares} marés{extra}", flush=True)
+            print(
+                f"{rotulo}: OK  {len(dias)} dias ({anos_txt}), {n_mares} marés{extra}",
+                flush=True,
+            )
 
         if not entradas:
             shutil.rmtree(staging, ignore_errors=True)
@@ -562,9 +759,9 @@ def converter(pdf_dir: Path, out_dir: Path, min_dias: int = MIN_VALID_DAYS) -> i
             return 1
 
         entradas.sort(key=lambda e: (e["numero"] is None, e["numero"] or 0))
-        anos = [e["ano"] for e in entradas]
         indice = {
-            "ano": max(set(anos), key=anos.count),
+            "ano": max(anos_indice),
+            "anos_disponiveis": sorted(anos_indice),
             "total": len(entradas),
             "portos": entradas,
         }
@@ -580,12 +777,12 @@ def converter(pdf_dir: Path, out_dir: Path, min_dias: int = MIN_VALID_DAYS) -> i
     print()
     print(
         f"Concluído: {len(entradas)}/{len(portos)} portos convertidos, "
-        f"{total_dias} dias e {total_mares} marés."
+        f"{total_dias} dias e {total_mares} marés (janela {ano_atual}-{ano_atual + 1})."
     )
     print(f"Índice: {out_dir / 'portos.json'}")
     print(f"Portos: {out_dir / 'portos'}")
     if falhas:
-        print(f"\n{len(falhas)} porto(s) não gerado(s):")
+        print(f"\n{len(falhas)} falha(s):")
         for msg in falhas:
             print(f"  - {msg}")
         return 1
@@ -612,20 +809,33 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Exemplos:\n"
             "  python scripts/converter_pdfs.py C:\\caminho\\para\\pdfs\n"
-            "  python scripts/converter_pdfs.py C:\\caminho\\para\\pdfs -o dados\n"
+            "  python scripts/converter_pdfs.py C:\\...\\dl_2026 C:\\...\\dl_2027 -o dados\n"
+            "  python scripts/converter_pdfs.py C:\\...\\dl_2026 C:\\...\\dl_2027 -o dados --ano-atual 2026\n"
         ),
     )
     parser.add_argument(
-        "pdf_dir",
-        help="pasta com os PDFs baixados (e o portos.json gerado por marinha_tabuas_mare.py)",
+        "pdf_dirs",
+        nargs="+",
+        metavar="PDF_DIR",
+        help=(
+            "pasta(s) com os PDFs baixados (e o portos.json gerado por "
+            "marinha_tabuas_mare.py); informe uma pasta por ano para mesclar"
+        ),
     )
     parser.add_argument(
         "-o", "--out", default="dados",
         help="pasta de saída (padrão: dados)",
     )
     parser.add_argument(
+        "--ano-atual", type=int, default=None,
+        help=(
+            "ano vigente da janela móvel (padrão: ano corrente do sistema); "
+            "são mantidos apenas este ano e o seguinte"
+        ),
+    )
+    parser.add_argument(
         "--min-dias", type=int, default=MIN_VALID_DAYS,
-        help=f"mínimo de dias válidos para gerar o JSON de um porto (padrão: {MIN_VALID_DAYS})",
+        help=f"mínimo de dias válidos por ano para aproveitar o PDF de um porto (padrão: {MIN_VALID_DAYS})",
     )
     return parser
 
@@ -633,7 +843,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     _configurar_saida()
     args = build_parser().parse_args(argv)
-    return converter(Path(args.pdf_dir), Path(args.out), min_dias=args.min_dias)
+    return converter(
+        args.pdf_dirs,
+        Path(args.out),
+        min_dias=args.min_dias,
+        ano_atual=args.ano_atual,
+    )
 
 
 if __name__ == "__main__":
